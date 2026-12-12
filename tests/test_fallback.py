@@ -14,6 +14,7 @@ import re
 import shutil
 import sys
 import tempfile
+import time
 import unittest
 import zipfile
 from pathlib import Path
@@ -41,6 +42,8 @@ def make_archive(widevine: bool = False, nesting: int = 1, marker: str = "") -> 
 class FakeNet:
     def __init__(self, stable: int) -> None:
         self.stable = stable
+        # Extra rollout entries on top of the stable version at 100%.
+        self.rollout: list[dict] = []
         self.releases: dict[str, dict] = {}
         self.files: dict[str, bytes] = {}
         self.calls: list[str] = []
@@ -64,6 +67,13 @@ class FakeNet:
 
     def get_json(self, url: str) -> dict:
         self.calls.append(url)
+        if "versionhistory" in url:
+            if "rollout" in self.down:
+                raise OSError("offline")
+            return {"releases": [
+                {"version": f"{self.stable}.0.7000.10", "fraction": 1, "fractionGroup": 1},
+                *self.rollout,
+            ]}
         if "chrome-for-testing" in url:
             if "stable" in self.down:
                 raise OSError("offline")
@@ -189,6 +199,8 @@ class PureFunctions(FallbackTestCase):
         self.assertEqual(m.parse_version("v157.0.8103.39-r1717349"), "157.0.8103.39")
         self.assertEqual(m.parse_version("v150-r2.02", "Release 150.0.7871.255 R2.02"), "150.0.7871.255")
         self.assertEqual(m.parse_version("ungoogled-chromium-156.0.8078.84-1_Win64.7z"), "156.0.8078.84")
+        self.assertEqual(m.parse_version("v150-r350", "Release 150.7871.289 R3.50"), "150.0.7871.289")
+        self.assertEqual(m.parse_version("v1.2.3", "157.0.8103.38-1.1"), "157.0.8103.38")
         self.assertIsNone(m.parse_version("v150-r2.02", None, "supermium_150_64_nonsetup.zip"))
 
     def test_freshness(self):
@@ -337,7 +349,12 @@ class Fallback(FallbackTestCase):
         spec = self.picks[0]
         self.assertEqual(spec["headline"], "Marmaduke is behind Chrome stable")
         self.assertIn("2 major versions behind Chrome 158", spec["intro"])
-        self.assertNotIn(MARMADUKE, [o["release"].repo for o in spec["options"]])
+        # Marmaduke itself only as the last item, "Keep Marmaduke".
+        self.assertEqual(
+            [o["release"].repo for o in spec["options"] if o["release"].repo == MARMADUKE],
+            [spec["options"][-1]["release"].repo],
+        )
+        self.assertTrue(spec["options"][-1]["keep"])
         self.assertEqual(spec["options"][spec["preselect"]]["release"].repo, UNGOOGLED)
         self.assertEqual(spec["options"][0]["warnings"], ["Compared with Marmaduke, no Widevine"])
         self.assertEqual(self.installed()["repo"], UNGOOGLED)
@@ -457,7 +474,7 @@ class Fallback(FallbackTestCase):
         self.net.stable = 159
         self.net.add(HIBBIKI, "159.0.8144.1", "chrome.7z")
         (self.dir / "fallback.json").write_text(
-            json.dumps({"declined_for_stable": 158}), encoding="utf-8"
+            json.dumps({"declined_for_stable": 158, "declined_at": time.time()}), encoding="utf-8"
         )
         self.start()
         self.assertEqual(len(self.picks), 2, "asked again for a new Chrome version")
@@ -479,6 +496,81 @@ class Fallback(FallbackTestCase):
         self.assertEqual(self.picks, [])
         self.assertEqual(self.installed()["repo"], HIBBIKI)
         self.assertEqual(self.installed()["tracked"], HIBBIKI)
+
+    def test_decline_expires_after_a_week(self):
+        self.make_marmaduke_outdated()
+        self.answer = None
+        self.start()
+        self.start()
+        self.assertEqual(len(self.picks), 1)
+
+        state = json.loads((self.dir / "fallback.json").read_text())
+        state["declined_at"] -= 6 * 24 * 3600
+        (self.dir / "fallback.json").write_text(json.dumps(state), encoding="utf-8")
+        self.start()
+        self.assertEqual(len(self.picks), 1, "still declined after six days")
+
+        state["declined_at"] -= 2 * 24 * 3600
+        (self.dir / "fallback.json").write_text(json.dumps(state), encoding="utf-8")
+        self.start()
+        self.assertEqual(len(self.picks), 2, "asked again after eight days")
+
+    def test_keep_is_an_item_of_its_own(self):
+        self.make_marmaduke_outdated()
+        self.answer = self.pick_repo(MARMADUKE)
+        self.start()
+        options = self.picks[0]["options"]
+        self.assertTrue(options[-1]["keep"])
+        self.assertEqual(options[-1]["title"], "Keep Marmaduke 156.0.8078.84")
+        self.assertIn("Chrome 159", options[-1]["notes"][-1])
+        self.assertNotEqual(self.picks[0]["preselect"], len(options) - 1)
+        self.assertEqual(self.installed()["repo"], MARMADUKE)
+        self.start()
+        self.assertEqual(len(self.picks), 1, "remembered like Esc")
+
+    def test_keep_alone_is_no_reason_to_ask(self):
+        self.make_marmaduke_outdated()
+        self.net.down |= {UNGOOGLED.lower(), HIBBIKI.lower(), SUPERMIUM.lower()}
+        self.start()
+        self.assertEqual(self.picks, [])
+
+    def test_early_rollout_is_not_stable_yet(self):
+        # Chrome 158 for 0.5% of users, as Chrome 160 on 2026-12-09.
+        self.net.rollout = [{"version": "158.0.7100.1", "fraction": 0.005, "fractionGroup": 2}]
+        (self.dir / "fallback.json").unlink()
+        self.start()
+        self.assertEqual(self.picks, [])
+        self.assertEqual(self.m.load_state()["stable"]["major"], 157)
+
+    def test_rollout_counts_from_35_percent_within_one_group(self):
+        m = self.m
+        rollout = lambda *entries: {"releases": [
+            {"version": v, "fraction": f, "fractionGroup": g} for v, f, g in entries
+        ]}
+        # The real data of 2026-12-13: 159 at 100% in one group, 160 at 0.5%.
+        self.assertEqual(m.stable_from_rollout(rollout(
+            ("158.0.8127.108", 0.495, 156), ("158.0.8127.109", 0.2475, 156),
+            ("159.0.8154.58", 0.2475, 156), ("158.0.8127.110", 0.005, 156),
+            ("160.0.8195.19", 0.005, 156), ("159.0.8154.59", 1, 155),
+            ("159.0.8154.59", 0, 156),
+        )), "159.0.8154.59")
+        # Two versions of one major add up.
+        self.assertEqual(m.stable_from_rollout(rollout(
+            ("159.0.1.1", 0.65, 1), ("160.0.1.1", 0.2, 1), ("160.0.1.2", 0.15, 1),
+        )), "160.0.1.2")
+        # Shares of different groups don't.
+        self.assertEqual(m.stable_from_rollout(rollout(
+            ("159.0.1.1", 1, 1), ("160.0.1.1", 0.2, 1), ("160.0.1.1", 0.2, 2), ("159.0.1.1", 0.8, 2),
+        )), "159.0.1.1")
+        self.assertIsNone(m.stable_from_rollout({}))
+
+    def test_chrome_for_testing_when_rollout_data_is_down(self):
+        self.net.down.add("rollout")
+        self.make_marmaduke_outdated()
+        self.answer = None
+        self.start()
+        self.assertEqual(len(self.picks), 1)
+        self.assertEqual(self.m.load_state()["stable"]["major"], 158)
 
     def test_decline_holds_when_the_scan_raises_stable(self):
         # Chrome for Testing says 158, Hibbiki is already out as 159.
@@ -586,14 +678,14 @@ class Fallback(FallbackTestCase):
         self.make_marmaduke_outdated()
         self.answer = None
         self.start()
-        stable_calls = sum("chrome-for-testing" in c for c in self.net.calls)
+        stable_calls = sum("versionhistory" in c for c in self.net.calls)
         (self.dir / "fallback.json").write_text(
             json.dumps({**json.loads((self.dir / "fallback.json").read_text()), "declined_for_stable": None}),
             encoding="utf-8",
         )
         before = self.net.github_calls()
         self.start()
-        self.assertEqual(sum("chrome-for-testing" in c for c in self.net.calls), stable_calls)
+        self.assertEqual(sum("versionhistory" in c for c in self.net.calls), stable_calls)
         self.assertEqual(self.net.github_calls() - before, 1, "only Marmaduke, the scan came from the cache")
 
 
@@ -856,6 +948,9 @@ class KeyPicker(FallbackTestCase):
         self.assertIn("Enter  Use this build", fallback)
         self.assertIn("Esc  Keep Marmaduke", fallback)
         self.assertIn("Compared with Marmaduke, no Widevine", fallback)
+        keep = plain(self.run_keys(["end", "cancel"], self.spec("fallback"))[1])
+        self.assertIn("Keep Marmaduke 156.0.8078.84", keep)
+        self.assertIn("Enter  Keep Marmaduke", keep.rsplit("\x1b[H", 1)[-1])
         change = plain(self.run_keys(["cancel"], self.spec("change"))[1])
         self.assertIn("Esc  Quit without changes", change)
 
