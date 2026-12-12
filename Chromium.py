@@ -520,8 +520,10 @@ class UpdateError(Exception):
 #
 # Based on src/sources.ts of chromiumbuilds, https://github.com/AmirAgassi/chromiumbuilds
 # Copyright (c) 2026 Amir Agassi, MIT License.
-# ungoogled-chromium's codecs were tested by us: chromiumbuilds lists them as
-# missing (https://github.com/AmirAgassi/chromiumbuilds/issues/11).
+# ungoogled-chromium's codecs were tested by us and reported in
+# https://github.com/AmirAgassi/chromiumbuilds/issues/11 (fixed there since).
+# Supermium supports Widevine only in its installed version, with patches:
+# the portable zip used here has no Widevine and users report DRM failing.
 #
 # google: "ungoogled" (no Google services), "nosync" (no Google sync) or "sync".
 KNOWN_BUILDS = [
@@ -577,14 +579,30 @@ FEATURES = (
     ("widevine", "Widevine"),
 )
 
+# The stable versions Google currently rolls out, and to which share of users.
+CHROME_ROLLOUT_URL = (
+    "https://versionhistory.googleapis.com/v1/chrome/platforms/win64/channels/stable"
+    "/versions/all/releases?filter=endtime%3Dnone%2Cfraction%3E0"
+)
+# A major version counts as Chrome stable once it reaches this share of stable
+# users in one of Google's rollout groups. Early test rollouts to a few
+# percent (Chrome 160 to 0.5% on 2026-12-09) don't count.
+STABLE_SHARE = 0.35
+# Used when the rollout data can't be had.
 CHROME_STABLE_URL = (
     "https://googlechromelabs.github.io/chrome-for-testing/last-known-good-versions.json"
 )
 CACHE_SECONDS = 3600
+# A "no" to the fallback offer holds for a week, or until a new Chrome stable.
+DECLINE_SECONDS = 7 * 24 * 3600
+DECLINE_KEYS = ("declined_for_stable", "declined_at")
 # Two or more major versions behind Chrome stable means missing security fixes.
 OUTDATED_GAP = 2
 
 VERSION_RE = re.compile(r"(?<![\d.])(\d+)\.\d+\.\d+\.\d+")
+# Short form without the minor version, which is always 0, e.g. Supermium's
+# "Release 150.7871.289 R3.50".
+SHORT_VERSION_RE = re.compile(r"(?<![\d.])(\d+)\.(\d+\.\d+)(?![\d.])")
 
 
 def same_repo(a: str | None, b: str | None) -> bool:
@@ -604,11 +622,18 @@ def display_name(repo: str) -> str:
 
 
 def parse_version(*texts: str | None) -> str | None:
-    """The first a.b.c.d version in the given texts, e.g. a tag or file name."""
+    """The first a.b.c.d version in the given texts, e.g. a tag or file name.
+
+    Failing that, the first a.c.d version, returned as a.0.c.d.
+    """
     for text in texts:
         match = VERSION_RE.search(text or "")
         if match:
             return match.group(0)
+    for text in texts:
+        match = SHORT_VERSION_RE.search(text or "")
+        if match:
+            return f"{match.group(1)}.0.{match.group(2)}"
     return None
 
 
@@ -696,14 +721,46 @@ def is_fresh(entry: dict | None) -> bool:
     return 0 <= age < CACHE_SECONDS
 
 
+def stable_from_rollout(data: dict) -> str | None:
+    """The newest version of the newest major version that reaches
+    STABLE_SHARE of the users in one of the rollout groups."""
+    shares: dict[tuple, float] = {}
+    newest: dict[int, str] = {}
+    for release in data.get("releases", []):
+        version = parse_version(release.get("version"))
+        fraction = release.get("fraction") or 0
+        if not version or fraction <= 0:
+            continue
+        major = major_of(version)
+        key = (release.get("fractionGroup"), major)
+        shares[key] = shares.get(key, 0) + fraction
+        newest[major] = max(
+            newest.get(major, version), version, key=lambda v: [int(n) for n in v.split(".")]
+        )
+    # A little slack for fractions like 0.2475 that don't add up exactly.
+    majors = [major for (_, major), share in shares.items() if share >= STABLE_SHARE - 1e-6]
+    return newest[max(majors)] if majors else None
+
+
+def fetch_chrome_stable() -> str:
+    """Chrome stable's version, from the rollout data or Chrome for Testing."""
+    try:
+        version = stable_from_rollout(http_get_json(CHROME_ROLLOUT_URL))
+        if version:
+            return version
+        log("Chrome's rollout data has no stable version, asking Chrome for Testing")
+    except Exception as e:
+        log(f"Could not get Chrome's rollout data: {e}")
+    return http_get_json(CHROME_STABLE_URL)["channels"]["Stable"]["version"]
+
+
 def chrome_stable_major(state: dict) -> int | None:
     """Chrome stable's major version, asked for at most once an hour."""
     cached = state.get("stable")
     if is_fresh(cached):
         return cached["major"]
     try:
-        data = http_get_json(CHROME_STABLE_URL)
-        version = data["channels"]["Stable"]["version"]
+        version = fetch_chrome_stable()
         major = major_of(parse_version(version))
         if major is None:
             raise ValueError(f"unexpected version {version!r}")
@@ -933,14 +990,18 @@ def picker_spec(
             return (len(PRIVACY_RANK), len(KNOWN_BUILDS))
         return (PRIVACY_RANK.get(build["google"], 2), KNOWN_BUILDS.index(build))
 
-    options = []
-    for release in sorted(releases, key=order):
-        build = known_build(release.repo)
+    def build_notes(build: dict | None) -> list[str]:
         notes = []
         if build and build.get("note"):
             notes.append(build["note"])
         if build and not build["widevine"] and build.get("widevine_by_hand"):
             notes.append("Widevine can be added by hand, see the README")
+        return notes
+
+    options = []
+    for release in sorted(releases, key=order):
+        build = known_build(release.repo)
+        notes = build_notes(build)
         warnings = compare_builds(build, base) if mode != "first" else []
         if installed_major and release.major and release.major < installed_major:
             warnings.append(
@@ -961,9 +1022,29 @@ def picker_spec(
             }
         )
 
+    if mode == "fallback":
+        # Staying is an item of its own, not only the Esc key.
+        options.append(
+            {
+                "release": original,
+                "title": f"Keep {display_name(REPO)} {original.version or ''}".strip(),
+                "status": status_text(original.major, stable),
+                "freshness": freshness(original.major, stable),
+                "enabled": True,
+                "keep": True,
+                "ok_label": f"Keep {display_name(REPO)}",
+                "features": describe_build(base),
+                "warnings": [],
+                "notes": build_notes(base)
+                + [f"Asked again in a week, or when Chrome {stable + 1} is out"],
+            }
+        )
+
     preselect = None
     for i, option in enumerate(options):
-        if option["enabled"] and (mode == "fallback" or same_repo(option["release"].repo, REPO)):
+        if option["enabled"] and not option.get("keep") and (
+            mode == "fallback" or same_repo(option["release"].repo, REPO)
+        ):
             preselect = i
             break
     if preselect is None:
@@ -1289,7 +1370,8 @@ def render_picker(spec: dict, selected: int, cols: int, rows: int) -> list[str]:
             for note in option["notes"]:
                 lines += [f"     {GREY}{line}{RESET}" for line in wrap(note, 5)]
         lines.append("")
-        keys = [("↑↓", "Choose"), ("Enter", spec["ok_label"]), ("Esc", spec["cancel_label"])]
+        ok_label = spec["options"][selected].get("ok_label") or spec["ok_label"]
+        keys = [("↑↓", "Choose"), ("Enter", ok_label), ("Esc", spec["cancel_label"])]
         lines.append(" " + "   ".join(f"{REVERSE} {k} {RESET} {label}" for k, label in keys))
         return lines
 
@@ -1385,7 +1467,7 @@ def show_picker(spec: dict) -> int | None:
 def pick_build(spec: dict) -> tuple[bool, Release | None]:
     """Show the picker. Returns (shown, choice); choice is None when the
     user declined, or when there was nothing to show or no way to show it."""
-    if not any(option["enabled"] for option in spec["options"]):
+    if not any(option["enabled"] and not option.get("keep") for option in spec["options"]):
         log("No other build is recent enough to offer")
         return False, None
     try:
@@ -1471,7 +1553,7 @@ def choose_build(state: dict, mode: str = "first") -> bool:
     elif not same_repo(choice.repo, REPO):
         set_tracked_build(choice)
         # A "no" to a fallback was about the old build.
-        if state.pop("declined_for_stable", None) is not None:
+        if drop_keys(state, *DECLINE_KEYS):
             save_state(state)
     return shown
 
@@ -1486,7 +1568,7 @@ def change_build() -> None:
         raise RuntimeError("Could not show the build picker")
     # The chosen build is installed as it is, also while a fallback was in
     # use: choosing is the answer to every open question about fallbacks.
-    if drop_keys(state, "fallback", "declined_for_stable"):
+    if drop_keys(state, "fallback", *DECLINE_KEYS):
         save_state(state)
     update_to_latest(allow_picker=False, offer_fallback=False)
 
@@ -1551,7 +1633,12 @@ def choose_release(
 
     # Remembered by the version known before the scan, which is what the
     # next start sees at this point too.
-    if state.get("declined_for_stable") == stable:
+    declined_at = state.get("declined_at")
+    if (
+        state.get("declined_for_stable") == stable
+        and isinstance(declined_at, (int, float))
+        and 0 <= time.time() - declined_at < DECLINE_SECONDS
+    ):
         log(f"No fallback wanted for Chrome {stable}, keeping {name}")
         return original
     if not allow_picker:
@@ -1561,19 +1648,20 @@ def choose_release(
     candidates = [r for r in scan_builds(state) if not same_repo(r.repo, REPO)]
     stable = effective_stable(state, [original.major, *[r.major for r in candidates]])
     shown, choice = pick_build(picker_spec("fallback", candidates, stable, original))
-    if choice is None:
-        # The button says "Keep <configured build>", so that's what happens,
-        # also when an outdated fallback was in use.
+    if choice is None or same_repo(choice.repo, REPO):
+        # Esc and the last item say "Keep <configured build>", so that's what
+        # happens, also when an outdated fallback was in use.
         log(f"No fallback build chosen, using {name}")
         state.pop("fallback", None)
         if shown:
             # Only a real "no" is remembered; a picker that couldn't be shown
             # or had nothing to offer is tried again on the next start.
             state["declined_for_stable"] = declined_key
+            state["declined_at"] = time.time()
         save_state(state)
         return original
 
-    state.pop("declined_for_stable", None)
+    drop_keys(state, *DECLINE_KEYS)
     state["fallback"] = {"repo": choice.repo, "for": REPO}
     save_state(state)
     log(f"Using {display_name(choice.repo)} until {name} catches up")
@@ -1618,7 +1706,7 @@ def offer_switch_back(
     if not shown:
         # Asked again on the next start.
         return kept
-    drop_keys(state, "fallback", "declined_for_stable")
+    drop_keys(state, "fallback", *DECLINE_KEYS)
     save_state(state)
     if choice is not None and same_repo(choice.repo, REPO):
         log(f"Switching back to {name} {original.version}")

@@ -73,9 +73,9 @@ From a terminal, `python Chromium.py --register` and `--unregister` do the same.
 
 ## When your build falls behind
 
-Volunteer-maintained builds sometimes fall behind [Chrome stable](https://googlechromelabs.github.io/chrome-for-testing/) for a while and miss security fixes. 
+Volunteer-maintained builds sometimes fall behind Chrome stable for a while and miss security fixes. A new Chrome version counts as stable once Google has rolled it out to at least 35% of users.
 
-When your build falls two or more major versions behind, Chromium-Py-Updater will offer to install an alternative build instead. Once your original build catches up, it offers to switch back.
+When your build falls two or more major versions behind, Chromium-Py-Updater will offer to install an alternative build instead. Once your original build catches up, it offers to switch back. If you choose to keep your build, you'll be asked again after a week, or sooner when the next Chrome version comes out.
 
 ## Good to know
 
