@@ -35,7 +35,7 @@ All files live in the work directory next to `Chromium.py`:
 | `register.bat`     | register Chromium-Py-Updater as your default browser   |
 | `choose-build.bat` | switch to another Chromium build                       |
 
-## Configuration
+## Optional Configuration
 
 On its first run Chromium-Py-Updater creates its default configuration in `config.jsonc`. After that the only lines it will update are `repo` and `asset_suffix`, when you select a new build. Any key you remove from the config falls back to its built-in default. Delete `config.jsonc` to get a fresh copy of the defaults.
 
@@ -63,7 +63,7 @@ Edit `config.jsonc` to your liking, for example:
 
 To track a build that isn't in the selection list, you can set `repo` and `asset_suffix` yourself.
 
-## Default browser
+## Set as default browser
 
 To use Chromium-Py-Updater as your default browser, double click `register.bat` and choose "Register".
 
