@@ -963,12 +963,26 @@ class SelfUpdate(FallbackTestCase):
                 self.assertTrue(self.launched)
                 self.assertEqual(self.script(), self.source)
                 self.assertEqual((self.dir / "register.bat").read_text(encoding="utf-8"), "old")
+
+    def test_missing_checksum_is_tried_again_after_an_hour(self):
         self.publish()
-        self.net.releases[self.REPO.lower()]["assets"][1]["digest"] = None
-        self.change_state(lambda s: s.pop("self_release", None))
+        asset = self.net.releases[self.REPO.lower()]["assets"][1]
+        digest, asset["digest"] = asset["digest"], None
+        self.answer = 0
         self.start()
-        self.assertIn("checksum", self.errors[0])
+        self.assertEqual((self.picks, self.errors), ([], []))
+        self.assertTrue(self.launched)
+        with self.assertUpdateError():
+            self.m.install_self(self.m.Release(self.REPO, asset, "v1.2.0"))
         self.assertEqual(self.script(), self.source)
+
+        asset["digest"] = digest
+        self.start()
+        self.assertEqual(self.picks, [], "not asked again within the hour")
+        self.change_state(lambda s: s["self_release"].update(checked_at=time.time() - 3700))
+        self.start()
+        self.assertEqual(len(self.picks), 1)
+        self.assertIn('\nVERSION = "v1.2.0"\n', self.script())
 
     def test_switched_off_or_without_a_version(self):
         self.publish()
