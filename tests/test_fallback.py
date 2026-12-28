@@ -12,6 +12,7 @@ import io
 import json
 import re
 import shutil
+import ssl
 import sys
 import tempfile
 import time
@@ -231,6 +232,22 @@ class PureFunctions(FallbackTestCase):
             m.read_installed(),
             {"repo": MARMADUKE, "asset": "ungoogled-chromium-156.0.8078.84-1_Win64.7z", "version": "156.0.8078.84"},
         )
+
+
+class Certificates(FallbackTestCase):
+    def test_expired_certificates_are_left_out_and_the_rest_is_kept(self):
+        now = time.time()
+
+        def certs(context):
+            pairs = zip(context.get_ca_certs(binary_form=True), context.get_ca_certs())
+            return {der: ssl.cert_time_to_seconds(cert["notAfter"]) >= now for der, cert in pairs}
+
+        default = ssl.create_default_context()
+        context = self.m.https_context()
+        self.assertEqual(set(certs(context)), {der for der, valid in certs(default).items() if valid})
+        self.assertEqual(context.verify_mode, ssl.CERT_REQUIRED)
+        self.assertTrue(context.check_hostname)
+        self.assertEqual(context.verify_flags, default.verify_flags)
 
 
 class FirstRun(FallbackTestCase):

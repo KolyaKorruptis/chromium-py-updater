@@ -4,6 +4,7 @@ import json
 import os
 import re
 import shutil
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -12,6 +13,7 @@ import urllib.request
 import winreg
 import zipfile
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from string import Formatter
 
@@ -229,6 +231,42 @@ except Exception as startup_error:
     sys.exit(1)
 
 
+@lru_cache(maxsize=1)
+def https_context() -> ssl.SSLContext:
+    """Python's usual certificate checks, minus Windows' expired certificates.
+
+    Windows keeps expired certificates in its store. When a server sends a
+    renewed one, Python still picks the expired copy and refuses to connect.
+    That broke GitHub in December 2026, with Let's Encrypt's ISRG Root X2.
+    An expired certificate is never accepted, so leaving them out is safe.
+    """
+    default = ssl.create_default_context()
+    try:
+        now = time.time()
+        expired = {
+            der
+            for der, cert in zip(default.get_ca_certs(binary_form=True), default.get_ca_certs())
+            if ssl.cert_time_to_seconds(cert["notAfter"]) < now
+        }
+        if not expired:
+            return default
+        # The same certificates Python loads by itself.
+        usable = [
+            der
+            for store in ("CA", "ROOT")
+            for der, encoding, trust in ssl.enum_certificates(store)
+            if encoding == "x509_asn"
+            and (trust is True or ssl.Purpose.SERVER_AUTH.oid in trust)
+            and der not in expired
+        ]
+        context = ssl.create_default_context(cadata=b"".join(dict.fromkeys(usable)))
+        context.set_default_verify_paths()
+        return context
+    except Exception as e:
+        log(f"Could not leave out expired certificates: {e}")
+        return default
+
+
 def http_get_json(url: str) -> dict:
     req = urllib.request.Request(
         url,
@@ -237,7 +275,7 @@ def http_get_json(url: str) -> dict:
             "Accept": "application/vnd.github+json",
         },
     )
-    with urllib.request.urlopen(req, timeout=API_TIMEOUT) as response:
+    with urllib.request.urlopen(req, timeout=API_TIMEOUT, context=https_context()) as response:
         return json.load(response)
 
 
@@ -290,9 +328,9 @@ def download_file(url: str, dest: Path) -> None:
     # transfer never leaves something that looks like a complete archive.
     part = dest.with_name(dest.name + ".part")
     try:
-        with urllib.request.urlopen(req, timeout=DOWNLOAD_TIMEOUT) as response, part.open(
-            "wb"
-        ) as f:
+        with urllib.request.urlopen(
+            req, timeout=DOWNLOAD_TIMEOUT, context=https_context()
+        ) as response, part.open("wb") as f:
             progress = DownloadProgress(int(response.headers.get("Content-Length") or 0))
             done = 0
             while True:
