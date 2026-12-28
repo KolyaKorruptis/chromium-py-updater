@@ -26,6 +26,8 @@ UNGOOGLED = "ungoogled-software/ungoogled-chromium-windows"
 HIBBIKI = "Hibbiki/chromium-win64"
 SUPERMIUM = "win32ss/supermium"
 
+MARMADUKE_CONFIG = json.dumps({"repo": MARMADUKE, "asset_suffix": "_Win64.7z"})
+
 
 def make_archive(widevine: bool = False, nesting: int = 1, marker: str = "") -> bytes:
     """A zip that looks like a Chromium build."""
@@ -222,6 +224,7 @@ class PureFunctions(FallbackTestCase):
         self.assertEqual(m.compare_builds(m.known_build(HIBBIKI), marmaduke), ["Less private than Marmaduke: Google sync"])
 
     def test_legacy_version_file(self):
+        (self.dir / "config.jsonc").write_text(MARMADUKE_CONFIG, encoding="utf-8")
         (self.dir / "latest.txt").write_text("ungoogled-chromium-156.0.8078.84-1_Win64.7z", encoding="utf-8")
         m = self.load()
         self.assertEqual(
@@ -239,10 +242,10 @@ class FirstRun(FallbackTestCase):
         spec = self.picks[0]
         self.assertEqual(spec["headline"], "Choose a Chromium build")
         names = [o["release"].repo for o in spec["options"]]
-        self.assertEqual(names, [MARMADUKE, UNGOOGLED, HIBBIKI, SUPERMIUM])
+        self.assertEqual(names, [UNGOOGLED, MARMADUKE, HIBBIKI, SUPERMIUM])
         self.assertEqual(spec["preselect"], 0)
         self.assertFalse(spec["options"][3]["enabled"], "Supermium 150 is outdated")
-        self.assertIn("Widevine can be added by hand, see the README", spec["options"][1]["notes"])
+        self.assertIn("Widevine can be added by hand, see the README", spec["options"][0]["notes"])
 
         self.assertEqual(self.installed()["repo"], HIBBIKI)
         self.assertTrue((self.dir / "bin" / "chrome.exe").exists(), "two nested folders flattened")
@@ -299,7 +302,8 @@ class FirstRun(FallbackTestCase):
 
     def test_one_picker_per_start_on_first_run(self):
         self.default_builds()
-        self.net.stable = 158  # the default, Marmaduke 156, is outdated
+        (self.dir / "config.jsonc").write_text(MARMADUKE_CONFIG, encoding="utf-8")
+        self.net.stable = 158  # the configured build, Marmaduke 156, is outdated
         self.answer = self.pick_repo(UNGOOGLED)
         self.start()
         self.assertEqual(len(self.picks), 1)
@@ -322,7 +326,34 @@ class FirstRun(FallbackTestCase):
         self.net.stable = 160
         self.start()
         self.assertEqual(self.picks, [])
-        self.assertEqual(self.installed()["repo"], MARMADUKE)
+        self.assertEqual(self.installed()["repo"], UNGOOGLED)
+
+    def test_build_missing_from_the_config_is_kept(self):
+        # Up to v1.0.2 choosing Marmaduke, then the default, wasn't saved.
+        path = self.dir / "config.jsonc"
+        self.default_builds()
+        for repo in (MARMADUKE, UNGOOGLED):
+            shutil.rmtree(self.dir / "bin", ignore_errors=True)
+            self.answer = self.pick_repo(repo)
+            self.start()
+            self.picks.clear()
+            for config in ("{}", None):
+                path.unlink()
+                if config:
+                    path.write_text(config, encoding="utf-8")
+                self.start()
+                self.assertEqual(self.picks, [])
+                self.assertEqual(self.installed()["repo"], repo)
+                self.assertIn(f'"repo": "{repo}"', path.read_text(encoding="utf-8"))
+
+    def test_build_in_the_config_wins_over_the_installed_one(self):
+        self.default_builds()
+        self.install_marmaduke()
+        (self.dir / "config.jsonc").write_text(
+            json.dumps({"repo": UNGOOGLED, "asset_suffix": "_windows_x64.zip"}), encoding="utf-8"
+        )
+        self.start()
+        self.assertEqual(self.installed()["repo"], UNGOOGLED)
 
 
 class Fallback(FallbackTestCase):
@@ -780,6 +811,7 @@ class ArchiveNames(FallbackTestCase):
 class ConsolePicker(FallbackTestCase):
     def spec(self):
         m = self.m
+        m.REPO = MARMADUKE
         R = m.Release
         releases = [
             R(UNGOOGLED, {"name": "a"}, "157.0.8103.38"),
@@ -852,8 +884,8 @@ class ChooseBuild(FallbackTestCase):
         self.start("--choose-build")
         spec = self.picks[0]
         self.assertEqual(spec["cancel_label"], "Quit without changes")
-        self.assertEqual(spec["preselect"], 0, "your build is preselected")
-        self.assertTrue(spec["options"][0]["status"].endswith(", your build"))
+        self.assertEqual(spec["preselect"], 1, "your build is preselected")
+        self.assertTrue(spec["options"][1]["status"].endswith(", your build"))
         hibbiki = next(o for o in spec["options"] if o["release"].repo == HIBBIKI)
         self.assertEqual(hibbiki["warnings"], ["Less private than Marmaduke: Google sync"])
 
@@ -915,6 +947,7 @@ class KeyPicker(FallbackTestCase):
             return m.picker_spec("first", releases, 157)
         if mode == "change":
             return m.picker_spec("change", releases, 157)
+        m.REPO = MARMADUKE
         return m.picker_spec("fallback", releases[1:], 158, releases[0])
 
     def run_keys(self, keys, spec=None, size=(100, 40)):
@@ -963,12 +996,12 @@ class KeyPicker(FallbackTestCase):
     def test_small_window_shows_details_of_the_selected_build_only(self):
         m = self.m
         spec = self.spec()
-        full = m.render_picker(spec, 1, 100, 60)
+        full = m.render_picker(spec, 0, 100, 60)
         self.assertIn("", full[6:-2], "blank lines between builds")
-        tighter = m.render_picker(spec, 1, 100, len(full))
+        tighter = m.render_picker(spec, 0, 100, len(full))
         self.assertEqual(len(tighter), len(full) - 3, "first the blank lines between builds go")
         self.assertIn("Google sync", "\n".join(tighter), "other builds keep their details")
-        small = m.render_picker(spec, 1, 100, len(tighter))
+        small = m.render_picker(spec, 0, 100, len(tighter))
         self.assertLess(len(small), len(tighter))
         text = "\n".join(small)
         self.assertIn("Widevine can be added by hand", text, "selected build keeps its details")
