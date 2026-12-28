@@ -20,6 +20,10 @@ import unittest
 import zipfile
 from pathlib import Path
 
+# A cached import would hide a script replaced within the same second. The
+# launcher itself runs as a script, which Python never caches.
+sys.dont_write_bytecode = True
+
 SCRIPT = Path(__file__).resolve().parent.parent / "Chromium.py"
 
 MARMADUKE = "macchrome/winchrome"
@@ -823,6 +827,193 @@ class ArchiveNames(FallbackTestCase):
             zf.writestr("Supermium/chrome.exe", "exe")
             zf.writestr("Supermium/150.0.7871.255/chrome.dll", "dll")
         return buf.getvalue()
+
+
+class SelfUpdate(FallbackTestCase):
+    REPO = "KolyaKorruptis/chromium-py-updater"
+
+    def setUp(self):
+        super().setUp()
+        self.default_builds()
+        self.answer = self.pick_repo(UNGOOGLED)
+        self.start()
+        self.picks.clear()
+        self.source = self.stamped("v1.1.0")
+        (self.dir / "Chromium.py").write_text(self.source, encoding="utf-8", newline="\n")
+        (self.dir / "register.bat").write_text("old", encoding="utf-8")
+
+    def stamped(self, version: str) -> str:
+        source = SCRIPT.read_text(encoding="utf-8")
+        self.assertEqual(source.count('\nVERSION = ""\n'), 1)
+        return source.replace('\nVERSION = ""\n', f'\nVERSION = "{version}"\n')
+
+    def publish(self, version="v1.2.0", script=None, digest_ok=True):
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            zf.writestr("Chromium.py", self.stamped(version) if script is None else script)
+            for name in ("register.bat", "new-tool.bat", "README.md", "LICENSE"):
+                zf.writestr(name, "new")
+            for name in ("config.jsonc", "latest.txt", "profile/x.bat", "../evil.bat"):
+                zf.writestr(name, "bad")
+        self.net.add(self.REPO, version, "chromium-py-updater.zip", data=buf.getvalue(), digest_ok=digest_ok)
+
+    def script(self) -> str:
+        return (self.dir / "Chromium.py").read_text(encoding="utf-8")
+
+    def self_checks(self) -> int:
+        return sum(self.REPO in call for call in self.net.calls)
+
+    def change_state(self, change) -> None:
+        path = self.dir / "fallback.json"
+        state = json.loads(path.read_text(encoding="utf-8"))
+        change(state)
+        path.write_text(json.dumps(state), encoding="utf-8")
+
+    def test_update(self):
+        self.publish()
+        config = (self.dir / "config.jsonc").read_text(encoding="utf-8")
+        installed = self.installed()
+        self.answer = 0
+        self.start()
+        self.assertEqual(self.errors, [])
+        self.assertTrue(self.launched)
+        self.assertEqual([p["headline"] for p in self.picks], ["Chromium-Py-Updater v1.2.0 is available"])
+        self.assertIn('\nVERSION = "v1.2.0"\n', self.script())
+        self.assertEqual((self.dir / "Chromium.py.old").read_text(encoding="utf-8"), self.source)
+        for name in ("register.bat", "new-tool.bat", "README.md", "LICENSE"):
+            self.assertEqual((self.dir / name).read_text(encoding="utf-8"), "new")
+        self.assertEqual((self.dir / "config.jsonc").read_text(encoding="utf-8"), config)
+        self.assertEqual(self.installed(), installed)
+        self.assertFalse((self.dir / "profile" / "x.bat").exists())
+        self.assertFalse((self.dir / "evil.bat").exists())
+        self.assertFalse((self.dir.parent / "evil.bat").exists())
+        self.assertEqual(list(self.dir.glob("tmp*")), [], "temporary folder removed")
+
+        self.start()
+        self.assertEqual(self.m.VERSION, "v1.2.0")
+        self.assertEqual(len(self.picks), 1, "the new version is up to date")
+
+    def test_only_newer_versions_are_offered(self):
+        for version in ("v1.1.0", "v1.0.9", "nightly"):
+            self.change_state(lambda s: s.pop("self_release", None))
+            self.publish(version)
+            self.start()
+        self.assertEqual(self.picks, [])
+        self.assertLess(self.m.self_version("v1.9.0"), self.m.self_version("v1.10.0"))
+
+    def test_checked_once_a_day(self):
+        self.publish("v1.1.0")
+        self.start()
+        self.start()
+        self.assertEqual(self.self_checks(), 1)
+        self.change_state(lambda s: s["self_release"].update(checked_at=time.time() - 25 * 3600))
+        self.start()
+        self.assertEqual(self.self_checks(), 2)
+
+    def test_not_now_holds_for_a_week_or_until_another_version(self):
+        self.publish()
+        for answer in (1, None):  # the item, and Esc
+            self.change_state(lambda s: s.pop("self_declined", None))
+            self.answer = answer
+            self.picks.clear()
+            self.start()
+            self.start()
+            self.assertEqual(len(self.picks), 1)
+            self.assertEqual(self.script(), self.source)
+            self.assertTrue(self.launched)
+
+        self.change_state(lambda s: s["self_declined"].update(at=time.time() - 8 * 24 * 3600))
+        self.start()
+        self.assertEqual(len(self.picks), 2)
+
+        self.publish("v1.3.0")
+        self.change_state(lambda s: s.pop("self_release"))
+        self.start()
+        self.assertEqual(len(self.picks), 3)
+
+    def test_failed_check_or_missing_zip_is_tried_again_after_an_hour(self):
+        self.start()  # GitHub doesn't know the repo
+        self.publish()
+        self.net.releases[self.REPO.lower()]["assets"] = []
+        self.start()
+        self.assertEqual((self.picks, self.self_checks()), ([], 1))
+        for expected in (2, 3):
+            self.change_state(lambda s: s["self_release"].update(checked_at=time.time() - 3700))
+            if expected == 3:
+                self.publish()
+                self.answer = 1
+            self.start()
+            self.assertTrue(self.launched)
+            self.assertEqual(self.self_checks(), expected)
+        self.assertEqual(len(self.picks), 1)
+
+    def test_bad_downloads_change_nothing(self):
+        cases = [
+            dict(digest_ok=False),
+            dict(script="def broken(:"),
+            dict(script=self.stamped("v1.1.9")),
+        ]
+        self.answer = 0
+        for case in cases:
+            with self.subTest(list(case)):
+                self.change_state(lambda s: s.pop("self_release", None))
+                self.publish(**case)
+                self.start()
+                self.assertEqual(len(self.errors), 1)
+                self.assertTrue(self.launched)
+                self.assertEqual(self.script(), self.source)
+                self.assertEqual((self.dir / "register.bat").read_text(encoding="utf-8"), "old")
+        self.publish()
+        self.net.releases[self.REPO.lower()]["assets"][1]["digest"] = None
+        self.change_state(lambda s: s.pop("self_release", None))
+        self.start()
+        self.assertIn("checksum", self.errors[0])
+        self.assertEqual(self.script(), self.source)
+
+    def test_switched_off_or_without_a_version(self):
+        self.publish()
+        path = self.dir / "config.jsonc"
+        config = path.read_text(encoding="utf-8")
+        path.write_text(config.replace('"self_update": true', '"self_update": false'), encoding="utf-8")
+        self.start()
+        path.write_text(config, encoding="utf-8")
+        shutil.copy(SCRIPT, self.dir / "Chromium.py")
+        self.start()
+        self.assertEqual((self.picks, self.self_checks()), ([], 0))
+
+    def test_not_while_chromium_runs_or_for_links(self):
+        self.publish()
+        self.start(running=True)
+        self.start("--", "https://example.com")
+        self.assertEqual((self.picks, self.self_checks()), ([], 0))
+
+    def test_one_question_per_start(self):
+        self.publish()
+        self.net.stable = 159  # the installed 157 is outdated
+        self.net.add(HIBBIKI, "159.0.8200.1", "chrome.7z", data=make_archive(widevine=True))
+        self.change_state(lambda s: s.clear())
+        self.answer = None
+        self.start()
+        self.assertEqual(len(self.picks), 1)
+        self.assertIn("v1.2.0", self.picks[0]["headline"])
+        self.start()
+        self.assertEqual(self.picks[1]["headline"], "ungoogled-chromium is behind Chrome stable")
+
+    def test_offered_although_the_chromium_update_fails(self):
+        self.publish()
+        self.net.down.add(UNGOOGLED.lower())
+        self.answer = 0
+        self.start()
+        self.assertTrue(self.launched)
+        self.assertIn('\nVERSION = "v1.2.0"\n', self.script())
+
+    def test_question_fits_the_console(self):
+        self.publish()
+        self.answer = None
+        self.start()
+        text = "\n".join(self.m.render_picker(self.picks[0], 0, 100, 40))
+        self.assertIn("https://github.com/KolyaKorruptis/chromium-py-updater/releases/tag/v1.2.0", text)
+        self.assertIn("You have v1.1.0", text)
 
 
 class ConsolePicker(FallbackTestCase):
