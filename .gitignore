@@ -5,6 +5,8 @@ profile/
 temp/
 latest.txt
 launch.log*
+fallback.json
+Chromium.py.old
 
 # Local configuration
 config.jsonc

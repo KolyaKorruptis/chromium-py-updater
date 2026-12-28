@@ -32,6 +32,7 @@ All files live in the work directory next to `Chromium.py`:
 | `fallback.json`    | cached Chrome stable version and build list            |
 | `launch.log`       | timestamped log of each run                            |
 | `config.jsonc`     | generated on first run; yours to edit                  |
+| `Chromium.py.old`  | the previous version, after an update of the updater   |
 | `register.bat`     | register Chromium-Py-Updater as your default browser   |
 | `choose-build.bat` | switch to another Chromium build                       |
 
@@ -51,6 +52,9 @@ Edit `config.jsonc` to your liking, for example:
 
   // Never offer another build, even when this one falls behind
   "offer_fallback": false,
+
+  // Never check for new versions of Chromium-Py-Updater itself
+  "self_update": false,
 
   "chromium_args": [
     "--user-data-dir={profile_dir}",
@@ -76,6 +80,12 @@ From a terminal, `python Chromium.py --register` and `--unregister` do the same.
 Volunteer-maintained builds sometimes fall behind Chrome stable for a while and miss security fixes. A new Chrome version counts as stable once Google has rolled it out to at least 35% of users.
 
 When your build falls two or more major versions behind, Chromium-Py-Updater will offer to install an alternative build instead. Once your original build catches up, it offers to switch back. If you choose to keep your build, you'll be asked again after a week, or sooner when the next Chrome version comes out.
+
+## Updates of Chromium-Py-Updater
+
+Once a day Chromium-Py-Updater checks GitHub for a new version of itself, and asks before installing it. Your profile, settings and Chromium build stay as they are. If you choose "Not now", you'll be asked again after a week, or sooner when another version comes out.
+
+Versions up to v1.0.2 can't do this yet: download the zip once more and extract it over the old files. Copies from a git checkout or GitHub's source archives never update themselves.
 
 ## Good to know
 

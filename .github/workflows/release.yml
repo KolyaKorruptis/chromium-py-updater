@@ -14,8 +14,16 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      # git archive honours export-ignore and eol=crlf from .gitattributes
-      - run: git archive --format=zip -o chromium-py-updater.zip HEAD
+      # Chromium.py compares its VERSION with the latest release to update itself.
+      # git archive honours export-ignore and eol=crlf from .gitattributes.
+      - run: |
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Tag $TAG isn't vX.Y.Z"; exit 1; }
+          sed -i "s/^VERSION = \"\"$/VERSION = \"$TAG\"/" Chromium.py
+          grep -qx "VERSION = \"$TAG\"" Chromium.py
+          git add Chromium.py
+          git archive --format=zip -o chromium-py-updater.zip "$(git write-tree)"
+        env:
+          TAG: ${{ github.event.release.tag_name }}
       - run: gh release upload "$TAG" chromium-py-updater.zip --clobber
         env:
           GH_TOKEN: ${{ github.token }}
