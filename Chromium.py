@@ -1797,7 +1797,7 @@ def update_to_latest(allow_picker: bool = True, offer_fallback: bool = True) -> 
 SELF_REPO = "KolyaKorruptis/chromium-py-updater"
 SELF_ASSET = "chromium-py-updater.zip"
 SELF_CHECK_SECONDS = 24 * 3600
-# After a failed check, or while a new release has no zip yet.
+# After a failed check, or while a new release has no zip or checksum yet.
 SELF_RETRY_SECONDS = 3600
 
 
@@ -1817,6 +1817,9 @@ def latest_self_release(state: dict) -> Release | None:
             asset = find_asset(data, SELF_ASSET)
             if not asset:
                 raise UpdateError(f"{data.get('tag_name')} has no {SELF_ASSET} yet")
+            if not asset.get("digest"):
+                # GitHub adds it a few seconds after the upload.
+                raise UpdateError(f"{SELF_ASSET} has no checksum yet")
             release = Release(SELF_REPO, asset, data.get("tag_name")).to_json()
             cached = {"release": release, "valid_for": SELF_CHECK_SECONDS}
         except Exception as e:
