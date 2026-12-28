@@ -106,10 +106,11 @@ def write_default_config(path: Path, config: dict) -> None:
     )
 
 
-def load_config() -> dict:
+def load_config() -> tuple[dict, bool]:
+    """The settings, and whether config.jsonc itself names the build."""
     default_config = {
-        "repo": "macchrome/winchrome",
-        "asset_suffix": "_Win64.7z",
+        "repo": "ungoogled-software/ungoogled-chromium-windows",
+        "asset_suffix": "_windows_x64.zip",
         "download_dir": "download",
         "extract_dir": "bin",
         "profile_dir": "profile",
@@ -138,7 +139,7 @@ def load_config() -> dict:
             )
         except OSError:
             pass
-        return default_config
+        return default_config, False
 
     def load_jsonc(path: Path) -> dict:
         lines = []
@@ -159,7 +160,7 @@ def load_config() -> dict:
         )
 
     default_config.update(user_config)
-    return default_config
+    return default_config, "repo" in user_config
 
 
 def safe_format(template: str, values: dict[str, str], context: str) -> str:
@@ -186,7 +187,7 @@ def safe_format(template: str, values: dict[str, str], context: str) -> str:
 
 
 try:
-    CONFIG = load_config()
+    CONFIG, BUILD_CONFIGURED = load_config()
 
     REPO = CONFIG["repo"]
     ASSET_SUFFIX = CONFIG["asset_suffix"]
@@ -526,16 +527,8 @@ class UpdateError(Exception):
 # the portable zip used here has no Widevine and users report DRM failing.
 #
 # google: "ungoogled" (no Google services), "nosync" (no Google sync) or "sync".
+# Builds that are equally private are offered in the order of this list.
 KNOWN_BUILDS = [
-    {
-        "name": "Marmaduke",
-        "repo": "macchrome/winchrome",
-        "asset_suffix": "_Win64.7z",
-        "google": "ungoogled",
-        "codecs": True,
-        "hevc": True,
-        "widevine": True,
-    },
     {
         "name": "ungoogled-chromium",
         "repo": "ungoogled-software/ungoogled-chromium-windows",
@@ -545,6 +538,15 @@ KNOWN_BUILDS = [
         "hevc": True,
         "widevine": False,
         "widevine_by_hand": True,
+    },
+    {
+        "name": "Marmaduke",
+        "repo": "macchrome/winchrome",
+        "asset_suffix": "_Win64.7z",
+        "google": "ungoogled",
+        "codecs": True,
+        "hevc": True,
+        "widevine": True,
     },
     {
         "name": "Hibbiki",
@@ -1482,9 +1484,10 @@ def pick_build(spec: dict) -> tuple[bool, Release | None]:
 
 def set_tracked_build(release: Release) -> None:
     """Make release's repo the configured one, in memory and in config.jsonc."""
-    global REPO, ASSET_SUFFIX
+    global REPO, ASSET_SUFFIX, BUILD_CONFIGURED
     build = known_build(release.repo)
     REPO = release.repo
+    BUILD_CONFIGURED = True
     ASSET_SUFFIX = build["asset_suffix"] if build else ASSET_SUFFIX
 
     try:
@@ -1515,6 +1518,20 @@ def set_tracked_build(release: Release) -> None:
         log(f"Saved {display_name(REPO)} as your build in {CONFIG_FILE.name}")
     except OSError as e:
         log(f"Could not save your choice in {CONFIG_FILE.name}: {e}")
+
+
+def restore_tracked_build() -> None:
+    """Record the build in use in config.jsonc when it doesn't name one.
+
+    Up to v1.0.2 choosing the default build, then Marmaduke, wasn't saved
+    there. Without this, a new default would replace the user's choice.
+    """
+    if BUILD_CONFIGURED:
+        return
+    installed = read_installed()
+    build = known_build(installed.get("tracked")) if installed else None
+    if build:
+        set_tracked_build(Release(build["repo"], {}, None))
 
 
 class PickerClosed(Exception):
@@ -1555,6 +1572,9 @@ def choose_build(state: dict, mode: str = "first") -> bool:
         # A "no" to a fallback was about the old build.
         if drop_keys(state, *DECLINE_KEYS):
             save_state(state)
+    elif not BUILD_CONFIGURED:
+        # The default was chosen: saved too, so a later default can't replace it.
+        set_tracked_build(choice)
     return shown
 
 
@@ -1830,6 +1850,7 @@ def main() -> None:
 
     ensure_dir(DOWNLOAD_DIR)
     ensure_dir(PROFILE_DIR)
+    restore_tracked_build()
 
     chrome_exe = EXTRACT_DIR / "chrome.exe"
 
