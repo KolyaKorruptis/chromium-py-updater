@@ -4,6 +4,7 @@ import json
 import os
 import re
 import shutil
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -12,9 +13,14 @@ import urllib.request
 import winreg
 import zipfile
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from string import Formatter
 
+
+# The release this copy came from, e.g. "v1.2.3". Written into the release zip
+# by .github/workflows/release.yml. A copy without it never updates itself.
+VERSION = ""
 
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_FILE = BASE_DIR / "config.jsonc"
@@ -118,6 +124,7 @@ def load_config() -> tuple[dict, bool]:
         "log_file": "launch.log",
         "temp_dir": "temp",
         "offer_fallback": True,
+        "self_update": True,
         "chromium_args": [
             "--user-data-dir={profile_dir}",
             "--no-default-browser-check",
@@ -192,6 +199,7 @@ try:
     REPO = CONFIG["repo"]
     ASSET_SUFFIX = CONFIG["asset_suffix"]
     OFFER_FALLBACK = bool(CONFIG["offer_fallback"])
+    SELF_UPDATE = bool(CONFIG["self_update"])
 
     FORMAT_VALUES = {
         "base_dir": str(BASE_DIR),
@@ -229,6 +237,42 @@ except Exception as startup_error:
     sys.exit(1)
 
 
+@lru_cache(maxsize=1)
+def https_context() -> ssl.SSLContext:
+    """Python's usual certificate checks, minus Windows' expired certificates.
+
+    Windows keeps expired certificates in its store. When a server sends a
+    renewed one, Python still picks the expired copy and refuses to connect.
+    That broke GitHub in December 2026, with Let's Encrypt's ISRG Root X2.
+    An expired certificate is never accepted, so leaving them out is safe.
+    """
+    default = ssl.create_default_context()
+    try:
+        now = time.time()
+        expired = {
+            der
+            for der, cert in zip(default.get_ca_certs(binary_form=True), default.get_ca_certs())
+            if ssl.cert_time_to_seconds(cert["notAfter"]) < now
+        }
+        if not expired:
+            return default
+        # The same certificates Python loads by itself.
+        usable = [
+            der
+            for store in ("CA", "ROOT")
+            for der, encoding, trust in ssl.enum_certificates(store)
+            if encoding == "x509_asn"
+            and (trust is True or ssl.Purpose.SERVER_AUTH.oid in trust)
+            and der not in expired
+        ]
+        context = ssl.create_default_context(cadata=b"".join(dict.fromkeys(usable)))
+        context.set_default_verify_paths()
+        return context
+    except Exception as e:
+        log(f"Could not leave out expired certificates: {e}")
+        return default
+
+
 def http_get_json(url: str) -> dict:
     req = urllib.request.Request(
         url,
@@ -237,7 +281,7 @@ def http_get_json(url: str) -> dict:
             "Accept": "application/vnd.github+json",
         },
     )
-    with urllib.request.urlopen(req, timeout=API_TIMEOUT) as response:
+    with urllib.request.urlopen(req, timeout=API_TIMEOUT, context=https_context()) as response:
         return json.load(response)
 
 
@@ -290,9 +334,9 @@ def download_file(url: str, dest: Path) -> None:
     # transfer never leaves something that looks like a complete archive.
     part = dest.with_name(dest.name + ".part")
     try:
-        with urllib.request.urlopen(req, timeout=DOWNLOAD_TIMEOUT) as response, part.open(
-            "wb"
-        ) as f:
+        with urllib.request.urlopen(
+            req, timeout=DOWNLOAD_TIMEOUT, context=https_context()
+        ) as response, part.open("wb") as f:
             progress = DownloadProgress(int(response.headers.get("Content-Length") or 0))
             done = 0
             while True:
@@ -1748,6 +1792,156 @@ def update_to_latest(allow_picker: bool = True, offer_fallback: bool = True) -> 
     install(target, installed)
 
 
+# ---------------------------------------------------------------- self-update
+
+SELF_REPO = "KolyaKorruptis/chromium-py-updater"
+SELF_ASSET = "chromium-py-updater.zip"
+SELF_CHECK_SECONDS = 24 * 3600
+# After a failed check, or while a new release has no zip yet.
+SELF_RETRY_SECONDS = 3600
+
+
+def self_version(text: object) -> tuple[int, ...] | None:
+    match = re.fullmatch(r"v?(\d+)\.(\d+)\.(\d+)", text) if isinstance(text, str) else None
+    return tuple(int(n) for n in match.groups()) if match else None
+
+
+def latest_self_release(state: dict) -> Release | None:
+    """Our own latest release, asked for at most once a day."""
+    cached = state.get("self_release")
+    cached = cached if isinstance(cached, dict) else {}
+    if not 0 <= time.time() - cached.get("checked_at", 0) < cached.get("valid_for", 0):
+        log(f"Checking for a new {APP_NAME}")
+        try:
+            data = http_get_json(f"https://api.github.com/repos/{SELF_REPO}/releases/latest")
+            asset = find_asset(data, SELF_ASSET)
+            if not asset:
+                raise UpdateError(f"{data.get('tag_name')} has no {SELF_ASSET} yet")
+            release = Release(SELF_REPO, asset, data.get("tag_name")).to_json()
+            cached = {"release": release, "valid_for": SELF_CHECK_SECONDS}
+        except Exception as e:
+            log(f"Could not check for a new {APP_NAME}: {e}")
+            cached = {"release": cached.get("release"), "valid_for": SELF_RETRY_SECONDS}
+        cached["checked_at"] = time.time()
+        state["self_release"] = cached
+        save_state(state)
+    return Release.from_json(cached["release"]) if cached.get("release") else None
+
+
+def self_update_spec(release: Release) -> dict:
+    """The update question, in the form the picker shows."""
+    option = {"enabled": True, "warnings": []}
+    return {
+        "headline": f"{APP_NAME} {release.version} is available",
+        "intro": (
+            f"You have {VERSION}. This updates {APP_NAME} itself, not Chromium. "
+            "Your profile, settings and Chromium build stay as they are."
+        ),
+        "options": [
+            {
+                **option,
+                "release": release,
+                "title": "Update",
+                "status": release.version,
+                "freshness": "current",
+                "features": "Used from the next start on. The old version is kept as Chromium.py.old",
+                "notes": [
+                    f"What's new: https://github.com/{SELF_REPO}/releases/tag/{release.version}"
+                ],
+            },
+            {
+                **option,
+                "release": None,
+                "title": "Not now",
+                "status": f"keep {VERSION}",
+                "freshness": "behind",
+                "ok_label": "Not now",
+                "features": "Asked again in a week, or when another version is out",
+                "notes": [],
+            },
+        ],
+        "preselect": 0,
+        "ok_label": "Update",
+        "cancel_label": "Not now",
+    }
+
+
+def install_self(release: Release) -> None:
+    """Replace this script and the files that come with it."""
+    script = BASE_DIR / "Chromium.py"
+    # In BASE_DIR, so that the files can be moved into place in one step each.
+    with tempfile.TemporaryDirectory(dir=BASE_DIR) as tmp_dir:
+        tmp_path = Path(tmp_dir)
+        archive = tmp_path / SELF_ASSET
+        log(f"Downloading {APP_NAME} {release.version}")
+        download_file(release.asset["browser_download_url"], archive)
+        # Unlike for Chromium builds, a missing checksum isn't accepted.
+        digest = release.asset.get("digest") or ""
+        if not digest.startswith("sha256:") or not file_matches_digest(archive, digest):
+            raise UpdateError("The download doesn't match its checksum")
+
+        new_files = tmp_path / "new"
+        new_files.mkdir()
+        with zipfile.ZipFile(archive) as zf:
+            for name in zf.namelist():
+                # Only the program's own files, none in folders.
+                if re.fullmatch(r"[\w-]+\.(py|bat|md)|LICENSE", name):
+                    (new_files / name).write_bytes(zf.read(name))
+
+        new_script = new_files / script.name
+        if not new_script.exists():
+            raise UpdateError(f"The download contains no {script.name}")
+        source = new_script.read_bytes()
+        try:
+            # Also fails when the new version needs a newer Python.
+            compile(source, script.name, "exec")
+        except (SyntaxError, ValueError) as e:
+            raise UpdateError(f"The new version doesn't work with this Python: {e}") from e
+        if f'\nVERSION = "{release.version}"'.encode() not in source:
+            raise UpdateError(f"The download isn't version {release.version}")
+
+        shutil.copy2(script, script.with_name(script.name + ".old"))
+        # The script last: if anything fails before, the old one still runs.
+        for path in sorted(new_files.iterdir(), key=lambda p: p.name == script.name):
+            path.replace(BASE_DIR / path.name)
+    log(f"Updated {APP_NAME} to {release.version}, used from the next start on")
+
+
+def update_self() -> bool:
+    """Offer a newer release of this script. Returns whether the user was
+    asked. Never raises: a problem here must not keep Chromium from starting."""
+    current = self_version(VERSION)
+    if not current or not SELF_UPDATE:
+        return False
+    shown = False
+    try:
+        state = load_state()
+        release = latest_self_release(state)
+        newest = self_version(release.version) if release else None
+        if not newest or newest <= current:
+            return False
+        declined = state.get("self_declined")
+        if (
+            isinstance(declined, dict)
+            and declined.get("version") == release.version
+            and 0 <= time.time() - declined.get("at", 0) < DECLINE_SECONDS
+        ):
+            return False
+        shown, choice = pick_build(self_update_spec(release))
+        if choice:
+            install_self(release)
+        elif shown:
+            state["self_declined"] = {"version": release.version, "at": time.time()}
+            save_state(state)
+    except Exception as e:
+        if shown:
+            # The user asked for the update, so say that it didn't work.
+            show_error(f"{e}\n\nThe current version stays in use.", f"Failed to update {APP_NAME}")
+        else:
+            log(f"Could not check for a new {APP_NAME}: {e}")
+    return shown
+
+
 APP_ID = "ChromiumLauncher"
 APP_NAME = "Chromium-Py-Updater"
 PROG_ID = "ChromiumLauncherHTML"
@@ -1873,7 +2067,9 @@ def main() -> None:
         log("Chromium is running, skipping the update check")
     else:
         try:
-            picker_shown = False
+            # First, so that a fixed version can be had when updating Chromium
+            # or the first install fails.
+            picker_shown = update_self()
             if not chrome_exe.exists() and OFFER_FALLBACK:
                 picker_shown = choose_build(load_state())
             # One picker per start is enough.
